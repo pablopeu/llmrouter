@@ -52,6 +52,33 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.module.validate(self.data)
 
+    def test_vision_chains_follow_each_tier_model(self):
+        self.data["backends"].update({"glm-full": {"provider": "test"}, "glm-flash": {"provider": "test"},
+                                      "deepseek-full": {"provider": "test"}})
+        self.data["tiers"] = {"opus": "glm-full", "sonnet": "glm-flash", "haiku": "glm-flash"}
+        self.data["vision"] = {"backend": "glm-full", "fallback": "deepseek-flash",
+                               "flash": {"backend": "glm-flash", "fallback": "deepseek-full"}}
+        self.module.validate(self.data)
+        config = self.module.build_litellm_config(self.data, self.module.resolve(self.data))
+        self.assertEqual([item["model_name"] for item in config["model_list"]], [
+            "opus", "sonnet", "haiku", "vision", "vision_fallback", "vision_flash", "vision_flash_fallback"])
+        self.assertEqual([item["litellm_params"]["model"] for item in config["model_list"][3:]],
+                         ["anthropic/glm-full", "anthropic/deepseek-flash",
+                          "anthropic/glm-flash", "anthropic/deepseek-full"])
+        self.assertEqual(config["router_settings"]["fallbacks"][-2:],
+                         [{"vision": ["vision_fallback"]}, {"vision_flash": ["vision_flash_fallback"]}])
+        self.assertEqual(self.module.vision_routes(self.data), {
+            "opus": "vision", "claude-opus-4-8": "vision", "sonnet": "vision_flash",
+            "claude-sonnet-4-6": "vision_flash", "haiku": "vision_flash", "claude-haiku-4-5": "vision_flash"})
+        # El respaldo de flash hereda el principal; un tier que no coincide con ninguna cadena va a la principal.
+        del self.data["vision"]["flash"]["fallback"]
+        self.data["tiers"]["haiku"] = "deepseek-flash"
+        config = self.module.build_litellm_config(self.data, self.module.resolve(self.data))
+        self.assertEqual(config["model_list"][-1]["litellm_params"]["model"], "anthropic/deepseek-flash")
+        self.assertEqual([self.module.vision_routes(self.data)[name] for name in ("haiku", "claude-haiku-4-5")],
+                         ["vision", "vision"])
+        self.assertEqual(self.module.vision_routes({**self.data, "vision": {}}), {})
+
     def test_reject_invalid_configuration(self):
         cases = [
             ("router", "master_key", None), ("router", "port", True),
@@ -59,11 +86,20 @@ class ConfigTests(unittest.TestCase):
             ("router", "fallbacks", {"opus": "haiku", "haiku": "opus"}),
             ("router", "fallbacks", {"opus": []}),
             ("tiers", "haiku", "missing"), ("vision", "backend", []),
+            ("vision", "flash", []), ("vision", "flash", {"backend": "missing"}),
+            ("vision", "flash", {"backend": "deepseek-flash"}),
         ]
         for section, key, value in cases:
             with self.subTest(section=section, key=key, value=value):
                 data = copy.deepcopy(self.data)
                 data.setdefault(section, {})[key] = value
+                with self.assertRaises(ValueError):
+                    self.module.validate(data)
+        for flash in ({"backend": "deepseek-flash", "fallback": "deepseek-flash"},
+                      {"backend": "deepseek-flash", "fallback": "missing"}):
+            with self.subTest(flash=flash):
+                data = copy.deepcopy(self.data)
+                data["vision"] = {"backend": "deepseek-flash", "flash": flash}
                 with self.assertRaises(ValueError):
                     self.module.validate(data)
         for key, value in (("api_key", None), ("api_base", "https://user:secret@provider.test")):
@@ -221,6 +257,26 @@ class ControllerTests(unittest.TestCase):
         with patch.object(routerctl, "request", return_value={"status": "healthy"}) as request:
             self.assertTrue(routerctl.ready(configuration()))
             request.assert_called_once_with(configuration(), "/health/readiness")
+
+    def test_vision_environment_follows_configuration(self):
+        module = routerctl.generator()
+        data = configuration()
+        self.assertEqual(routerctl.vision_environment(module, data), {})
+        data["backends"]["glm-fixture"] = {"provider": "test"}
+        data["vision"] = {"backend": "glm-fixture", "fallback": "deepseek-flash"}
+        environment = routerctl.vision_environment(module, data)
+        self.assertEqual(environment["LLMROUTER_VISION_MODEL"], "vision")
+        self.assertEqual(environment["LLMROUTER_VISION_USER_IMAGES"], "1")
+        self.assertEqual(json.loads(environment["LLMROUTER_VISION_ROUTES"]),
+                         {"opus": "vision", "claude-opus-4-8": "vision", "sonnet": "vision",
+                          "claude-sonnet-4-6": "vision", "haiku": "vision", "claude-haiku-4-5": "vision"})
+        data["vision"] = {"backend": "glm-fixture"}
+        environment = routerctl.vision_environment(module, data)
+        self.assertNotIn("LLMROUTER_VISION_USER_IMAGES", environment)
+        data["vision"]["flash"] = {"backend": "deepseek-flash"}
+        self.assertEqual(routerctl.vision_environment(module, data)["LLMROUTER_VISION_USER_IMAGES"], "1")
+        self.assertEqual(json.loads(routerctl.vision_environment(module, data)["LLMROUTER_VISION_ROUTES"])["haiku"],
+                         "vision_flash")
 
     def test_claude_permissions_are_explicit_and_prompt_unchanged(self):
         for arguments, expected in ((["hello", "--unsafe"], ["hello", "--unsafe"]),

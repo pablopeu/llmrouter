@@ -16,6 +16,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parent
 PYTHON = ROOT / ".venv/bin/python"
 SERVICE = "llmrouter.service"
+VISION_VARIABLES = ("LLMROUTER_VISION_MODEL", "LLMROUTER_VISION_USER_IMAGES", "LLMROUTER_VISION_ROUTES")
 
 
 def generator():
@@ -74,6 +75,17 @@ def wait_ready(data):
     raise RuntimeError("El router no quedo listo. Revisar journalctl --user -u llmrouter.")
 
 
+def vision_environment(module, data):
+    """Variables que necesita el hook de vision; el resto del ruteo va en config.yaml."""
+    if not data.get("vision", {}).get("backend"):
+        return {}
+    environment = {"LLMROUTER_VISION_MODEL": module.VISION_ALIAS}
+    if module.vision_has_deepseek(data):
+        environment["LLMROUTER_VISION_USER_IMAGES"] = "1"
+    environment["LLMROUTER_VISION_ROUTES"] = json.dumps(module.vision_routes(data))
+    return environment
+
+
 def run_proxy():
     os.umask(0o077)
     module = generator()
@@ -81,13 +93,9 @@ def run_proxy():
     environment = os.environ.copy()
     environment["LITELLM_MASTER_KEY"] = data["router"]["master_key"]
     environment["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
-    environment.pop("LLMROUTER_VISION_MODEL", None)
-    environment.pop("LLMROUTER_VISION_USER_IMAGES", None)
-    if data.get("vision", {}).get("backend"):
-        environment["LLMROUTER_VISION_MODEL"] = "vision"
-        backend = module.resolve_vision(data)
-        if backend["litellm_provider"] == "anthropic" and backend["model"].startswith("deepseek"):
-            environment["LLMROUTER_VISION_USER_IMAGES"] = "1"
+    for name in VISION_VARIABLES:
+        environment.pop(name, None)
+    environment.update(vision_environment(module, data))
     host = data["router"].get("host", "127.0.0.1")
     port = str(data["router"].get("port", 4000))
     executable = str(ROOT / ".venv/bin/litellm")

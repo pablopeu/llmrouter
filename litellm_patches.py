@@ -33,6 +33,18 @@ via el endpoint OpenAI-compatible de z.ai). El pre-call hook detecta bloques
 de imagen en el historial y reescribe el modelo a ese alias ANTES del routing:
 Claude Code sigue mandando su tier (opus/sonnet/haiku) y el request sale por
 el modelo multimodal sin tocar el cliente. Sin la env var, el hook no toca nada.
+OJO: la deteccion escanea TODO el historial, asi que una sola imagen (ej. un
+Read de un PNG) rerutea todos los turnos posteriores de esa sesion.
+Con la seccion opcional 'vision.flash' hay dos cadenas y cada tier usa la cuyo
+modelo es el suyo (full con full, flash con flash), segun el mapa JSON
+LLMROUTER_VISION_ROUTES que publica routerctl; un tier sin coincidencia va a
+la principal.
+
+Conteo de tokens
+----------------
+`/v1/messages/count_tokens` (lo emite Claude Code) se resuelve siempre con el
+tokenizer local. Sin el parche, LiteLLM lo reenvia a la API real de Anthropic
+con la clave del proveedor y el contenido del request.
 
 El pipeline normaliza historial MCP, conserva bloques huerfanos como texto
 historico y aisla thinking por cuenta, modelo, contexto y respuesta. Las cuotas
@@ -486,6 +498,41 @@ def _patch_web_search_cost_tracker() -> None:
 _patch_web_search_cost_tracker()
 
 
+def _patch_token_counting() -> None:
+    """Deja el conteo de tokens en local: nunca se llama a api.anthropic.com.
+
+    LiteLLM resuelve `/v1/messages/count_tokens` (lo emite Claude Code) y su
+    `acount_tokens()` con el token counter del proveedor `anthropic`
+    (`AnthropicTokenCounter`). Ese counter llama a la API real de Anthropic
+    sin respetar el `api_base` del deployment, y le manda la clave del
+    proveedor junto con el contenido del request (system, tools, mensajes).
+    Aca el proveedor nunca es Anthropic: la llamada da 401 y LiteLLM cae al
+    tokenizer local, pero el prompt ya viajo a un tercero que no se eligio.
+
+    Fix: `should_use_token_counting_api` pasa a devolver False. LiteLLM usa
+    directo el tokenizer local, el mismo que ya usaba despues del 401.
+    """
+    try:
+        from litellm.llms.anthropic.count_tokens.token_counter import AnthropicTokenCounter
+    except Exception as e:  # estructura inesperada de LiteLLM: no romper el arranque
+        logger.warning("no se pudo importar anthropic count_tokens: %s", e)
+        return
+
+    if getattr(AnthropicTokenCounter, "_llmrouter_local_count_patched", False):
+        return
+
+    AnthropicTokenCounter.should_use_token_counting_api = (
+        lambda self, custom_llm_provider=None: False
+    )
+    AnthropicTokenCounter._llmrouter_local_count_patched = True
+    logger.info(
+        "patch aplicado: conteo de tokens siempre local (sin llamadas a api.anthropic.com)."
+    )
+
+
+_patch_token_counting()
+
+
 def _move_assistant_images(messages):
     """Mantiene imagenes historicas y las ubica en el proximo turno user."""
     if not isinstance(messages, list):
@@ -563,6 +610,15 @@ class _PatchesLogger(CustomLogger):
                 return True
         return False
 
+    @staticmethod
+    def _vision_group(model, default):
+        """Grupo de vision que le toca al tier (full con full, flash con flash)."""
+        try:
+            routes = json.loads(os.environ.get("LLMROUTER_VISION_ROUTES", "") or "{}")
+        except ValueError:
+            routes = {}
+        return routes.get(model, default) if isinstance(routes, dict) else default
+
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
         """Repara la adyacencia tool_use/tool_result (400 de DeepSeek en el
         fallback) y reroutea requests con imagen al modelo de vision."""
@@ -578,16 +634,17 @@ class _PatchesLogger(CustomLogger):
         try:
             vision_model = os.environ.get("LLMROUTER_VISION_MODEL", "").strip()
             if vision_model and isinstance(data, dict):
-                if data.get("model") != vision_model and self._has_image_blocks(
+                groups = (vision_model, vision_model + "_flash")
+                if data.get("model") not in groups and self._has_image_blocks(
                     data.get("messages")
                 ):
                     orig = data.get("model", "?")
-                    data["model"] = vision_model
+                    data["model"] = self._vision_group(orig, vision_model)
                     logger.info(
                         "vision reroute: %s -> %s (request con bloques de imagen)",
-                        orig, vision_model,
+                        orig, data["model"],
                     )
-                if data.get("model") == vision_model and os.environ.get("LLMROUTER_VISION_USER_IMAGES") == "1":
+                if data.get("model") in groups and os.environ.get("LLMROUTER_VISION_USER_IMAGES") == "1":
                     data["messages"] = _move_assistant_images(data.get("messages"))
         except Exception as e:  # nunca romper el request
             logger.warning("vision reroute fallo (no rompe el request): %s", e)

@@ -5,7 +5,7 @@
 1. Editar únicamente `models.yaml`; conservar una copia privada previa.
 2. La clave de cada backend debe ser su ID exacto en el proveedor.
 3. Asignar `tiers.opus`, `tiers.sonnet` y `tiers.haiku` a backends existentes.
-4. Mantener `vision.backend` salvo que se quiera cambiar visión explícitamente.
+4. Mantener la sección `vision` salvo que se quiera cambiar visión explícitamente. Al cambiarla, emparejar por clase de modelo (full con full, flash con flash) y usar como respaldo solo modelos que vean imágenes: `deepseek-v4-pro` es de solo texto.
 5. Conservar fallbacks unidireccionales: `opus → haiku`, `sonnet → haiku`.
 6. Validar y probar antes de tocar el servicio:
 
@@ -31,11 +31,13 @@ para streams más largos. No existe un segundo proceso Moon Bridge que reiniciar
 
 | Síntoma | Acción |
 |---------|--------|
-| `429`, código `1308` | Cuota del proveedor agotada: fallback automático y cooldown local de cinco minutos. Esperar reset remoto si ambos proveedores fallan. |
+| `429`, código `1308` | Cuota de Z.AI agotada. El cooldown local evita insistir durante cinco minutos; los fallbacks de tier quedan dentro de Z.AI y no rescatan. Esperar el reset remoto. |
+| `402`, `billing_error` | Sin saldo en DeepSeek. Solo se nota cuando Z.AI falla, porque el respaldo de visión tampoco responde. Confirmar con `GET https://api.deepseek.com/user/balance` y cargar saldo. |
 | `unknown variant mcp_tool_use` | Verificar que el proceso cargó el código actualizado; la prueba de integración reproduce este caso. |
 | Thinking multi-turn | Revisar `logs/deepseek_thinking.log`; no borrar historial. Caché acotada y retries compatibles están activos. |
 | Imágenes rechazadas | Verificar backend de visión y journal; no activar sondas que registren URLs firmadas. |
-| Visión: `1261`, `Prompt exceeds max length` | DeepSeek Flash tiene una ventana mayor y GLM-5V queda como respaldo, pero ambos tienen límites. Si ambos rechazan el contexto, compactar explícitamente la conversación; no se recorta automáticamente. |
+| `1261`, `Prompt exceeds max length` | El contexto supera la ventana del modelo. Z.AI y DeepSeek tienen 1M, así que el respaldo lo rechaza igual: compactar explícitamente la conversación; no se recorta automáticamente. |
+| Respuestas que "no pueden ver" una imagen | Un pedido con imágenes llegó a `deepseek-v4-pro`, que es de solo texto. Revisar que ninguna cadena de `vision` lo use como respaldo. |
 | `models.yaml` inválido | Corregir sin editar archivos generados; `llmrouter check` no modifica el servicio. |
 | Puerto ocupado | Revisar `ss -ltnp`; no matar procesos ajenos por número de puerto. |
 | Proxy caído | `systemctl --user status llmrouter`; systemd reinicia fallos inesperados automáticamente. |

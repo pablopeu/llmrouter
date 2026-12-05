@@ -153,10 +153,35 @@ class MCPHookTests(unittest.IsolatedAsyncioTestCase):
         image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
         messages[1]["content"][2]["content"].append(image)
         data = {"model": "opus", "messages": messages}
-        with patch.dict(os.environ, {"LLMROUTER_VISION_MODEL": "vision", "LLMROUTER_PROBE_IMAGES": ""}):
+        with patch.dict(os.environ, {"LLMROUTER_VISION_MODEL": "vision", "LLMROUTER_PROBE_IMAGES": "",
+                                     "LLMROUTER_VISION_ROUTES": ""}):
             data = await litellm_patches_handler.async_pre_call_hook(None, None, data, "anthropic_messages")
         self.assertEqual(data["model"], "vision")
         self.assertEqual(data["messages"][1]["content"][-1], image)
+
+    async def test_vision_chain_follows_the_tier_model(self):
+        image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+        environment = {"LLMROUTER_VISION_MODEL": "vision", "LLMROUTER_PROBE_IMAGES": "",
+                       "LLMROUTER_VISION_USER_IMAGES": "1",
+                       "LLMROUTER_VISION_ROUTES": json.dumps(
+                           {"opus": "vision", "sonnet": "vision_flash", "claude-sonnet-4-6": "vision_flash"})}
+
+        async def hook(model, content):
+            data = {"model": model, "messages": [{"role": "user", "content": content}]}
+            with patch.dict(os.environ, environment):
+                return await litellm_patches_handler.async_pre_call_hook(None, None, data, "anthropic_messages")
+
+        for model, expected in (("opus", "vision"), ("sonnet", "vision_flash"), ("claude-sonnet-4-6", "vision_flash"),
+                                ("haiku", "vision"), ("vision_flash", "vision_flash")):
+            with self.subTest(model=model):
+                # haiku no esta en el mapa: cae a la cadena principal
+                self.assertEqual((await hook(model, [image]))["model"], expected)
+        self.assertEqual((await hook("sonnet", "hola"))["model"], "sonnet")
+        moved = {"model": "vision_flash", "messages": [{"role": "assistant", "content": [image]},
+                                                       {"role": "user", "content": "seguir"}]}
+        with patch.dict(os.environ, environment):
+            moved = await litellm_patches_handler.async_pre_call_hook(None, None, moved, "anthropic_messages")
+        self.assertEqual(moved["messages"][1]["content"][0], image)
 
     async def test_real_router_fallback_after_429(self):
         await self.assert_router_fallback(stream=False)
@@ -248,6 +273,26 @@ class MCPHookTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(requests[-1][1]["messages"][1]["content"][-1]["text"], "Estado: listo.")
         finally:
             router.reset()
+
+
+class TokenCountTests(unittest.IsolatedAsyncioTestCase):
+    async def test_count_tokens_never_calls_anthropic_api(self):
+        from litellm.llms.anthropic.count_tokens.handler import AnthropicCountTokensHandler
+
+        messages = [{"role": "user", "content": "Contá el contexto."}]
+        # El fallback local del SDK solo acepta herramientas en formato OpenAI.
+        tools = [{"type": "function", "function": {
+            "name": "read", "description": "lee un archivo",
+            "parameters": {"type": "object", "properties": {}},
+        }}]
+        with patch.object(AnthropicCountTokensHandler, "handle_count_tokens_request",
+                          side_effect=AssertionError("llamada remota a api.anthropic.com")) as remote:
+            response = await litellm.main.acount_tokens(
+                model="anthropic/glm-5.3", messages=messages, tools=tools, system="fixture",
+                api_key="test-only", api_base="https://primary.test",
+            )
+        remote.assert_not_called()
+        self.assertGreater(response.total_tokens, 0)
 
 
 if __name__ == "__main__":

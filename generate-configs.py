@@ -17,6 +17,7 @@ CANONICAL = {
     "haiku": "claude-haiku-4-5",
 }
 VISION_ALIAS = "vision"
+VISION_FLASH_ALIAS = "vision_flash"
 
 
 def die(message):
@@ -62,6 +63,17 @@ def validate_url(value, label):
         die(f"{label} debe ser una URL HTTP(S) sin credenciales embebidas.")
 
 
+def validate_vision_chain(chain, label, backends, inherited=None):
+    backend = chain.get("backend")
+    if backend is not None and (not isinstance(backend, str) or backend not in backends):
+        die(f"vision.{label}backend no existe en backends.")
+    fallback = chain.get("fallback", inherited)
+    if fallback is not None and (
+        not backend or not isinstance(fallback, str) or fallback not in backends or fallback == backend
+    ):
+        die(f"vision.{label}fallback debe ser un backend existente distinto de su backend.")
+
+
 def effective_backend(data, name):
     backend = data["backends"][name]
     defaults = data["providers"][backend["provider"]].get("defaults", {})
@@ -102,15 +114,14 @@ def validate(data):
     for tier in TIERS:
         if not isinstance(tiers.get(tier), str) or tiers[tier] not in backends:
             die(f"Tier '{tier}': backend inexistente.")
-    if vision.get("backend") is not None and (
-        not isinstance(vision["backend"], str) or vision["backend"] not in backends
-    ):
-        die("vision.backend no existe en backends.")
-    if vision.get("fallback") is not None and (
-        not vision.get("backend") or not isinstance(vision["fallback"], str)
-        or vision["fallback"] not in backends or vision["fallback"] == vision["backend"]
-    ):
-        die("vision.fallback debe ser un backend existente distinto de vision.backend.")
+    flash = vision.get("flash", {})
+    if not isinstance(flash, dict):
+        die("vision.flash debe ser un mapa.")
+    validate_vision_chain(vision, "", backends)
+    if flash:
+        if not vision.get("backend"):
+            die("vision.flash requiere vision.backend.")
+        validate_vision_chain(flash, "flash.", backends, vision.get("fallback"))
     if is_placeholder(router.get("master_key")):
         die("router.master_key vacia, nula o placeholder.")
     host = router.get("host", "127.0.0.1")
@@ -156,14 +167,51 @@ def resolve_vision(data):
     return resolve_backend(data, name) if name else None
 
 
+def vision_chains(data):
+    """Grupos de vision y sus backends: {grupo: (backend, respaldo o None)}.
+
+    Cada cadena atiende a los tiers cuyo modelo es su backend (full con full,
+    flash con flash); la principal, ademas, a los que no coincidan con ninguna.
+    El respaldo de 'flash' hereda el principal si no se define.
+    """
+    vision = data.get("vision", {})
+    flash = vision.get("flash") or {}
+    chains = {}
+    if vision.get("backend"):
+        chains[VISION_ALIAS] = (vision["backend"], vision.get("fallback"))
+    if flash.get("backend"):
+        chains[VISION_FLASH_ALIAS] = (flash["backend"], flash.get("fallback", vision.get("fallback")))
+    return chains
+
+
+def vision_routes(data):
+    """Tier o alias canonico -> grupo de vision que le toca; vacio sin vision."""
+    chains = vision_chains(data)
+    if not chains:
+        return {}
+    own = {backend: group for group, (backend, _) in chains.items()}
+    return {name: own.get(data["tiers"][tier], VISION_ALIAS)
+            for tier in data["tiers"] for name in (tier, CANONICAL[tier])}
+
+
+def vision_has_deepseek(data):
+    """True si alguna cadena pasa por DeepSeek, que no acepta imagenes en
+    turnos del asistente."""
+    return any(
+        resolve_backend(data, name)["litellm_provider"] == "anthropic"
+        and resolve_backend(data, name)["model"].startswith("deepseek")
+        for backend, fallback in vision_chains(data).values()
+        for name in (backend, fallback) if name
+    )
+
+
 def build_litellm_config(data, resolved):
     deployments = dict(resolved)
-    vision = resolve_vision(data)
-    if vision:
-        deployments[VISION_ALIAS] = vision
-    fallback_vision = data.get("vision", {}).get("fallback")
-    if fallback_vision:
-        deployments["vision_fallback"] = resolve_backend(data, fallback_vision)
+    chains = vision_chains(data)
+    for group, (backend, fallback) in chains.items():
+        deployments[group] = resolve_backend(data, backend)
+        if fallback:
+            deployments[f"{group}_fallback"] = resolve_backend(data, fallback)
     model_list = []
     for alias, backend in deployments.items():
         params = {
@@ -196,7 +244,8 @@ def build_litellm_config(data, resolved):
                 {alias: [target]}
                 for source, target in router.get("fallbacks", {}).items()
                 for alias in (source, CANONICAL[source])
-            ] + ([{"vision": ["vision_fallback"]}] if fallback_vision else []),
+            ] + [{group: [f"{group}_fallback"]}
+                 for group, (_, fallback) in chains.items() if fallback],
         },
     }
 

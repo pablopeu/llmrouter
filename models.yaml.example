@@ -65,12 +65,16 @@ backends:
     display_name: "DeepSeek V4.1 Flash"
     description: "DeepSeek V4.1 Flash (id del proveedor: deepseek-flash) — rapido y barato"
 
-# Vision (opcional): backend al que se deriva cualquier request con imagen.
-# El hook pre-call de LiteLLM reescribe el modelo al alias "vision" cuando el
-# historial trae bloques de imagen. Quita esta seccion para desactivarlo.
+# Vision (opcional): cadenas a las que se deriva cualquier request con imagen.
+# El hook pre-call de LiteLLM reescribe el modelo ANTES del routing. Cada tier
+# usa la cadena cuyo modelo es el suyo (full con full, flash con flash); si
+# ninguno coincide, va a la principal. El respaldo de "flash" hereda el de
+# arriba si no se define. Quita esta seccion para desactivarlo.
 vision:
-  backend: deepseek-flash
-  fallback: glm-5v-turbo
+  backend: glm-5.3
+  fallback: deepseek-flash   # el respaldo debe ver imagenes: deepseek-v4-pro es solo texto
+  flash:
+    backend: glm-5.3-flash
 
 # ASIGNACION DE TIERS — edita esto para reasignar el mejor / intermedio / barato.
 # El valor es la clave de un backend (= id del modelo) definido arriba.

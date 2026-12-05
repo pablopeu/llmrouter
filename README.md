@@ -97,8 +97,20 @@ router:
 - `providers.<nombre>.defaults` permite heredar opciones; el backend puede
   sobreescribir `api_base` y `litellm_provider` (`anthropic` u `openai`).
 - `vision.backend` selecciona el backend multimodal y `vision.fallback`, si se
-  configura, uno distinto como respaldo. La instalación actual usa DeepSeek
-  Flash para visión y GLM-5V como respaldo; los consumos se cobran por proveedor.
+  configura, uno distinto como respaldo. `vision.flash` define una segunda
+  cadena (`backend` y, opcional, `fallback`, que hereda el principal).
+- Cada tier con imágenes usa la cadena cuyo modelo es el suyo: full con full y
+  flash con flash. Un tier que no coincide con ninguna va a `vision`. El desvío
+  es por request y revisa todo el historial: desde la primera imagen (por
+  ejemplo, un `Read` de un PNG), todos los turnos de esa sesión salen por su
+  cadena de visión aunque el tier sea `opus`.
+- En la instalación actual los tres tiers usan Z.AI y DeepSeek queda reservado a
+  visión, solo como respaldo: GLM-5.4 y GLM-5.3-Flash atienden las imágenes y
+  DeepSeek Flash entra si el modelo de Z.AI falla o rechaza el contexto.
+  `deepseek-v4-pro` es de solo texto y no sirve de respaldo de visión. Los dos
+  proveedores tienen 1M de ventana: más allá de eso nadie toma el pedido.
+- Los fallbacks de tier no cambian de proveedor: si Z.AI falla por completo, los
+  pedidos sin imágenes no tienen respaldo.
 - No se permiten claves nulas, puertos inválidos, backends inexistentes ni
   ciclos de fallback. Una configuración inválida no reemplaza la anterior.
 - Se exponen los tiers y los aliases canónicos `claude-opus-4-8`,
@@ -125,6 +137,9 @@ permite terminar solicitudes durante hasta 120 segundos, antes de forzar salida.
   sin descartar los datos ni separar llamadas y resultados de herramientas.
 - Cuota `429/1308`: intenta el fallback; recuerda la cuenta agotada durante
   300 segundos por endpoint para no insistir en cada tier. Después vuelve a probar.
+- Conteo de tokens: `/v1/messages/count_tokens` se resuelve con el tokenizer
+  local. Sin el parche, LiteLLM lo reenvía a `api.anthropic.com` con la clave
+  del proveedor y el contenido del request.
 - Thinking DeepSeek: caché por endpoint, modelo, credencial hasheada, sistema,
   herramientas, prefijo y respuesta real del asistente. Soporta respuestas
   normales y streaming; límites de 512 entradas, 8 MiB y una hora de TTL.
@@ -150,9 +165,10 @@ journalctl --user -u llmrouter.service -n 80 --no-pager
 ```
 
 Las pruebas offline cubren configuración y publicación, permisos, wrappers,
-aislamiento y límites de caché, MCP, cuota, aliases, herramientas, streaming y
-visión. La integración levanta otro proxy en un puerto efímero con proveedores
-locales simulados; no usa claves reales ni reinicia el router operativo.
+aislamiento y límites de caché, MCP, cuota, aliases, herramientas, streaming,
+visión y conteo de tokens. La integración levanta otro proxy en un puerto
+efímero con proveedores locales simulados; no usa claves reales ni reinicia el
+router operativo.
 `test --live` devuelve salida no cero si falla un tier.
 
 No usar `/health` como chequeo rutinario: puede invocar proveedores. El
